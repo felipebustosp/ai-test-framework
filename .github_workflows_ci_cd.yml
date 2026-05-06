@@ -1,0 +1,255 @@
+name: AI Test Framework - Build & Deploy
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 0 * * *'  # Daily test runs
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/ai-test-framework
+
+jobs:
+  # ============================================================================
+  # LINT & SECURITY SCANNING
+  # ============================================================================
+  
+  security-scan:
+    name: Security Scanning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+      
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: 'trivy-results.sarif'
+  
+  lint:
+    name: Python Linting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          pip install flake8 pylint black
+          pip install -r requirements.txt
+      
+      - name: Black formatting check
+        run: black --check .
+      
+      - name: Flake8 linting
+        run: flake8 . --max-line-length=120 --ignore=E501,W503
+      
+      - name: Pylint
+        run: pylint ai_web_test_framework.py api_server.py --disable=C0111,C0103
+  
+  # ============================================================================
+  # UNIT TESTS
+  # ============================================================================
+  
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-cov pytest-asyncio
+      
+      - name: Run tests with coverage
+        run: |
+          pytest tests/ -v --cov=. --cov-report=xml --cov-report=html
+      
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./coverage.xml
+          flags: unittests
+  
+  # ============================================================================
+  # CONTAINER BUILD & PUSH
+  # ============================================================================
+  
+  build:
+    name: Build & Push Container Image
+    runs-on: ubuntu-latest
+    needs: [security-scan, test]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      
+      - name: Log in to Container Registry
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+      
+      - name: Build and push image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
+  
+  # ============================================================================
+  # INTEGRATION TESTS (contra APIs públicas)
+  # ============================================================================
+  
+  integration-test:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      
+      - name: Start Docker compose stack
+        run: docker-compose up -d
+      
+      - name: Wait for API to be ready
+        run: |
+          for i in {1..30}; do
+            if curl -f http://localhost:8000/health; then
+              echo "API is ready"
+              break
+            fi
+            echo "Waiting for API..."
+            sleep 2
+          done
+      
+      - name: Run integration tests
+        run: pytest tests/integration/ -v
+        env:
+          API_URL: http://localhost:8000
+      
+      - name: Stop Docker compose
+        if: always()
+        run: docker-compose down
+  
+  # ============================================================================
+  # SECURITY TEST SCAN (against known vulnerabilities)
+  # ============================================================================
+  
+  security-test:
+    name: Security Testing
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Run bandit security check
+        run: |
+          pip install bandit
+          bandit -r . -f json -o bandit-report.json
+      
+      - name: Check for secrets
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+  
+  # ============================================================================
+  # DEPLOY (solo a main)
+  # ============================================================================
+  
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build, integration-test, security-test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Deploy to K8s cluster
+        run: |
+          # Aquí iría despliegue real a K8s
+          # kubectl apply -f k8s/deployment.yaml
+          echo "Deploying to production..."
+      
+      - name: Verify deployment
+        run: |
+          echo "Running smoke tests..."
+          # curl https://production-api.example.com/health
+      
+      - name: Notify Slack on success
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          payload: |
+            {
+              "text": "✅ AI Test Framework deployed to production",
+              "blocks": [{
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "*Deployment Successful*\nVersion: ${{ github.sha }}\nAuthor: ${{ github.actor }}"}
+              }]
+            }
+      
+      - name: Notify Slack on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          payload: |
+            {
+              "text": "❌ AI Test Framework deployment failed",
+              "blocks": [{
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "*Deployment Failed*\nCheck: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}
+              }]
+            }

@@ -1,0 +1,71 @@
+version: '3.8'
+
+services:
+  # AI Web Test Framework API
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-test-framework-api
+    ports:
+      - "8000:8000"
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - APP_HOST=0.0.0.0
+      - APP_PORT=8000
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+    volumes:
+      - test-data:/data
+      - ./logs:/app/logs
+    restart: unless-stopped
+    networks:
+      - test-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Prometheus para monitoring
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ai-test-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - test-network
+    depends_on:
+      - api
+
+  # Grafana para visualización
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ai-test-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    networks:
+      - test-network
+    depends_on:
+      - prometheus
+
+volumes:
+  test-data:
+  prometheus-data:
+  grafana-data:
+
+networks:
+  test-network:
+    driver: bridge
